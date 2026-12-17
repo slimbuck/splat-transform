@@ -11,4 +11,4 @@ export { writePly } from './write-ply';
 export { writeSog, writeSogSource } from './write-sog';
 export { writeSpz } from './write-spz';
 export { writeVoxel } from './write-voxel';
-export type { WriteVoxelOptions, VoxelMetadata } from './write-voxel';
+export type { WriteVoxelOptions, VoxelMetadata, VoxelFormat } from './write-voxel';

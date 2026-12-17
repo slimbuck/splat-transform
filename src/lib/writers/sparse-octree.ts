@@ -225,10 +225,11 @@ function calculateTreeDepth(gridBounds: Bounds, voxelResolution: number): number
         gridBounds.max.z - gridBounds.min.z
     );
     const blockSize = voxelResolution * 4;
+    // Grid bounds are whole blocks; round so float error in the extent can't add a level.
     const blocksPerAxis = Math.max(
-        Math.ceil(gridSize.x / blockSize),
-        Math.ceil(gridSize.y / blockSize),
-        Math.ceil(gridSize.z / blockSize)
+        Math.round(gridSize.x / blockSize),
+        Math.round(gridSize.y / blockSize),
+        Math.round(gridSize.z / blockSize)
     );
     return Math.max(1, Math.ceil(Math.log2(blocksPerAxis)));
 }

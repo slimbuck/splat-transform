@@ -87,6 +87,10 @@ export { processDataTable } from './process';
 // csv/ksplat/mjs/sog return a `DataTable`)
 export { readCsv, readGlb, readKsplat, readMjs, readPly, readSog, readSplat, readSpz } from './readers';
 
+// Voxel collision files (reference decoder for .voxel.json + .voxel.bin, v1.1 and v2)
+export { readVoxel } from './readers';
+export type { VoxelData, VoxelMetadataV2, VoxelGeneration, VoxelFrame, VoxelOutside, VoxelRoot } from './readers';
+
 // Individual writers (advanced use; DataTable-input compat set)
 export {
     writeSog,
@@ -99,7 +103,7 @@ export {
     writeGlb,
     writeVoxel
 } from './writers';
-export type { WriteImageOptions, WriteVoxelOptions, VoxelMetadata } from './writers';
+export type { WriteImageOptions, WriteVoxelOptions, VoxelMetadata, VoxelFormat } from './writers';
 
 // Camera animation tracks for multi-frame image output (editor project,
 // viewer settings, or a plain frame list)

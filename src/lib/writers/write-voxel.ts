@@ -11,8 +11,10 @@ import {
 } from '../data-table';
 import type { Bounds } from '../data-table';
 import { GpuDilation, GpuVoxelization } from '../gpu';
-import { writeFile } from '../io/write';
+import { writeFile, ZipFileSystem } from '../io/write';
 import type { FileSystem } from '../io/write';
+import { voxelTreeDepth } from '../readers/read-voxel';
+import type { VoxelGeneration, VoxelMetadataV2, VoxelOutside, VoxelRoot } from '../readers/read-voxel';
 import { GaussianBVH } from '../spatial';
 import type { CollisionMeshShape, DeviceCreator } from '../types';
 import { fmtCount, logger, Transform } from '../utils';
@@ -23,7 +25,12 @@ import type { BlockMaskBuffer } from '../voxel/block-mask-buffer';
 import { SparseVoxelGrid } from '../voxel/sparse-voxel-grid';
 
 import { buildCollisionMesh } from './collision-glb';
-import { buildSparseOctree, buildSparseOctreeFromBuffer, MAX_V1_MIXED_LEAVES } from './sparse-octree';
+import {
+    buildSparseOctree,
+    buildSparseOctreeFromBuffer,
+    MAX_V1_MIXED_LEAVES,
+    SOLID_LEAF_MARKER
+} from './sparse-octree';
 import type { SparseOctree } from './sparse-octree';
 import { logWrittenFile } from './utils';
 
@@ -135,8 +142,11 @@ const assertMutableGridFits = (
  * Options for writing a voxel octree file.
  */
 type WriteVoxelOptions = {
-    /** Output filename ending in .voxel.json */
+    /** Output filename ending in .voxel.json (metadata + .voxel.bin pair) or .voxel (v2 bundle) */
     filename: string;
+
+    /** Format version for .voxel.json output. .voxel bundles are always v2. Default: '1.1' */
+    format?: VoxelFormat;
 
     /** Gaussian splat data to voxelize */
     dataTable: DataTable;
@@ -346,13 +356,184 @@ const cropToNavigable = (
 };
 
 /**
- * Write octree data to files.
+ * Voxel file format version to write.
+ */
+type VoxelFormat = '1.1' | '2';
+
+/**
+ * Extra information recorded in v2 metadata.
+ *
+ * @ignore
+ */
+type VoxelFileInfo = {
+    /** Format version for `.voxel.json` output. `.voxel` bundles are always v2. Default: '1.1' */
+    format?: VoxelFormat;
+    /** What readers assume outside the grid. Default: 'empty' */
+    outside?: VoxelOutside;
+    /** Settings the voxels were generated with. */
+    generation?: VoxelGeneration;
+    /** Number of Gaussians the voxels were generated from. */
+    sourceCount?: number;
+};
+
+/**
+ * Encode an octree's node arrays in the v2 binary layout: the mixed-leaf masks (`lo, hi` u32
+ * pairs, in the order the leaves appear in the BFS node array), then 2 bytes per interior node
+ * in BFS order (`childMask`, `solidMask`).
+ *
+ * @param nodes - Octree nodes in the in-memory layout.
+ * @param leafData - Mixed-leaf masks.
+ * @returns The binary and the counts the metadata records.
+ * @ignore
+ */
+const encodeVoxelV2 = (
+    nodes: Uint32Array,
+    leafData: Uint32Array
+): { bin: Uint8Array; root: VoxelRoot; numInteriorNodes: number; numMixedLeaves: number; numNodes: number } => {
+    if (nodes.length === 0) {
+        return { bin: new Uint8Array(0), root: 'empty', numInteriorNodes: 0, numMixedLeaves: 0, numNodes: 0 };
+    }
+    if (nodes[0] === SOLID_LEAF_MARKER) {
+        return { bin: new Uint8Array(0), root: 'solid', numInteriorNodes: 0, numMixedLeaves: 0, numNodes: 1 };
+    }
+
+    let numInteriorNodes = 0;
+    let numMixedLeaves = 0;
+    for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (node === SOLID_LEAF_MARKER) continue;
+        if (node >>> 24 === 0) numMixedLeaves++;
+        else numInteriorNodes++;
+    }
+
+    const bin = new Uint8Array(numMixedLeaves * 8 + numInteriorNodes * 2);
+    const masks = new Uint32Array(bin.buffer, 0, numMixedLeaves * 2);
+    let m = 0;
+    let t = numMixedLeaves * 8;
+    for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (node === SOLID_LEAF_MARKER) continue;
+        const childMask = node >>> 24;
+        if (childMask === 0) {
+            const leaf = node & 0xffffff;
+            masks[m++] = leafData[leaf * 2];
+            masks[m++] = leafData[leaf * 2 + 1];
+            continue;
+        }
+        const base = node & 0xffffff;
+        let solidMask = 0;
+        let k = 0;
+        for (let o = 0; o < 8; o++) {
+            if (!(childMask & (1 << o))) continue;
+            if (nodes[base + k++] === SOLID_LEAF_MARKER) solidMask |= 1 << o;
+        }
+        bin[t++] = childMask;
+        bin[t++] = solidMask;
+    }
+
+    return { bin, root: 'interior', numInteriorNodes, numMixedLeaves, numNodes: nodes.length };
+};
+
+/**
+ * Build the v2 metadata and binary for an octree.
+ *
+ * @param octree - Sparse octree structure to write.
+ * @param info - Extra information recorded in the metadata.
+ * @returns The metadata and binary.
+ * @ignore
+ */
+const buildVoxelV2 = (octree: SparseOctree, info: VoxelFileInfo): { metadata: VoxelMetadataV2; bin: Uint8Array } => {
+    const blockSize = 4 * octree.voxelResolution;
+    const min = octree.gridBounds.min;
+    const max = octree.gridBounds.max;
+    const originBlock: [number, number, number] = [
+        Math.round(min.x / blockSize),
+        Math.round(min.y / blockSize),
+        Math.round(min.z / blockSize)
+    ];
+    const blocks: [number, number, number] = [
+        Math.round((max.x - min.x) / blockSize),
+        Math.round((max.y - min.y) / blockSize),
+        Math.round((max.z - min.z) / blockSize)
+    ];
+    if (octree.nodes.length > 0 && voxelTreeDepth(blocks) !== octree.treeDepth) {
+        throw new Error(
+            `writeVoxel: octree depth ${octree.treeDepth} does not match the depth ${voxelTreeDepth(blocks)} derived from the grid size`
+        );
+    }
+
+    const encoded = encodeVoxelV2(octree.nodes, octree.leafData);
+    const metadata: VoxelMetadataV2 = {
+        version: '2.0',
+        asset: {
+            generator: `splat-transform v${version}`
+        },
+        frame: 'playcanvas',
+        outside: info.outside ?? 'empty',
+        voxelSize: octree.voxelResolution,
+        originBlock,
+        blocks,
+        root: encoded.root,
+        numInteriorNodes: encoded.numInteriorNodes,
+        numMixedLeaves: encoded.numMixedLeaves,
+        numNodes: encoded.numNodes,
+        binByteLength: encoded.bin.byteLength,
+        ...(info.generation ? { generation: info.generation } : {}),
+        source: {
+            ...(info.sourceCount !== undefined ? { count: info.sourceCount } : {}),
+            bounds: {
+                min: [octree.sceneBounds.min.x, octree.sceneBounds.min.y, octree.sceneBounds.min.z],
+                max: [octree.sceneBounds.max.x, octree.sceneBounds.max.y, octree.sceneBounds.max.z]
+            }
+        } as VoxelMetadataV2['source']
+    };
+    return { metadata, bin: encoded.bin };
+};
+
+/**
+ * Write octree data to files. A `.voxel.json` filename writes the metadata and its `.voxel.bin`
+ * next to it, as v1.1 (the default) or v2 (`info.format: '2'`). A `.voxel` filename writes a v2
+ * bundle: a zip holding `<name>.voxel.json` and `<name>.voxel.bin`, stored uncompressed with each
+ * entry's data starting on a 4-byte boundary.
  *
  * @param fs - File system for writing output files.
- * @param jsonFilename - Output filename for JSON metadata.
+ * @param filename - Output filename ending in `.voxel.json` or `.voxel`.
  * @param octree - Sparse octree structure to write.
+ * @param info - Format version and extra v2 metadata.
  */
-const writeOctreeFiles = async (fs: FileSystem, jsonFilename: string, octree: SparseOctree): Promise<void> => {
+const writeOctreeFiles = async (
+    fs: FileSystem,
+    filename: string,
+    octree: SparseOctree,
+    info: VoxelFileInfo = {}
+): Promise<void> => {
+    const bundle = filename.toLowerCase().endsWith('.voxel');
+    if (bundle && info.format === '1.1') {
+        throw new Error('writeVoxel: .voxel bundles are v2 only; write a .voxel.json pair for v1.1');
+    }
+
+    if (bundle || info.format === '2') {
+        const { metadata, bin } = buildVoxelV2(octree, info);
+        const jsonBytes = new TextEncoder().encode(JSON.stringify(metadata, null, 2));
+        if (bundle) {
+            const name = basename(filename).slice(0, -'.voxel'.length);
+            const bundleWriter = await fs.createWriter(filename);
+            const zipFs = new ZipFileSystem(bundleWriter, { align: 4 });
+            await writeFile(zipFs, `${name}.voxel.json`, jsonBytes);
+            await writeFile(zipFs, `${name}.voxel.bin`, bin);
+            await zipFs.close();
+            logWrittenFile(basename(filename), bundleWriter.bytesWritten);
+        } else {
+            await writeFile(fs, filename, jsonBytes);
+            logWrittenFile(basename(filename), jsonBytes.byteLength);
+            const binFilename = filename.replace(/\.voxel\.json$/i, '.voxel.bin');
+            await writeFile(fs, binFilename, bin);
+            logWrittenFile(basename(binFilename), bin.byteLength);
+        }
+        return;
+    }
+
+    const jsonFilename = filename;
     // Build metadata object
     const metadata: VoxelMetadata = {
         version: '1.1',
@@ -426,6 +607,7 @@ const writeOctreeFiles = async (fs: FileSystem, jsonFilename: string, octree: Sp
 const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<void> => {
     const {
         filename,
+        format,
         dataTable: input,
         voxelResolution = 0.05,
         opacityCutoff = 0.1,
@@ -658,10 +840,21 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
         logger.info(`mixed leaves: ${fmtCount(octree.numMixedLeaves)}`);
 
         const writingSub = logger.group('Writing');
-        await writeOctreeFiles(fs, filename, octree);
+        await writeOctreeFiles(fs, filename, octree, {
+            format,
+            outside: hasFillExterior ? 'solid' : 'empty',
+            generation: {
+                opacityCutoff,
+                exteriorFill: hasFillExterior ? { radius: navExteriorRadius! } : null,
+                floorFill: hasFloorFill ? { dilation: floorFillDilation } : null,
+                carve: hasNav ? { height: navCapsule!.height, radius: navCapsule!.radius } : null,
+                seed: hasFillExterior || hasNav ? [navSeed!.x, navSeed!.y, navSeed!.z] : null
+            },
+            sourceCount: input.numRows
+        });
 
         if (glbBytes) {
-            const glbFilename = filename.replace('.voxel.json', '.collision.glb');
+            const glbFilename = filename.replace(/\.voxel(\.json)?$/i, '.collision.glb');
             await writeFile(fs, glbFilename, glbBytes);
             logWrittenFile(basename(glbFilename), glbBytes.length);
         }
@@ -674,4 +867,4 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
     }
 };
 
-export { writeVoxel, writeOctreeFiles, type WriteVoxelOptions, type VoxelMetadata };
+export { writeVoxel, writeOctreeFiles, encodeVoxelV2, type WriteVoxelOptions, type VoxelMetadata, type VoxelFormat };

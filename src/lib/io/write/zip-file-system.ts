@@ -80,8 +80,16 @@ class ZipFileSystem implements FileSystem {
     createWriter: (filename: string) => Promise<Writer>;
     mkdir: (path: string) => Promise<void>;
 
-    constructor(writer: Writer) {
+    /**
+     * @param writer - Writer for the archive bytes.
+     * @param options - Archive options.
+     * @param options.align - Byte alignment for the start of each entry's data. Entries are padded
+     * with an extra field in their local header, as Android's zipalign does, so readers can view
+     * stored data in place (e.g. as a `Uint32Array`). Default: 1 (no padding).
+     */
+    constructor(writer: Writer, options: { align?: number } = {}) {
         const zip64Limit = ZipFileSystem.zip64Limit;
+        const align = options.align ?? 1;
         const textEncoder = new TextEncoder();
         const files: ZipEntry[] = [];
         let activeEntry: ZipEntry | null = null;
@@ -97,8 +105,21 @@ class ZipFileSystem implements FileSystem {
             const filenameBuf = textEncoder.encode(filename);
             const nameLen = filenameBuf.length;
 
-            const header = new Uint8Array(30 + nameLen);
+            // pad with an extra field (id 0xD935, as zipalign) so the entry data
+            // starts on an `align` boundary; a field needs at least its 4-byte header
+            let extraLen = (align - ((offset + 30 + nameLen) % align)) % align;
+            if (extraLen > 0 && extraLen < 4) {
+                extraLen += align * Math.ceil((4 - extraLen) / align);
+            }
+
+            const header = new Uint8Array(30 + nameLen + extraLen);
             const view = new DataView(header.buffer);
+            if (extraLen > 0) {
+                view.setUint16(28, extraLen, true);
+                view.setUint16(30 + nameLen, 0xd935, true);
+                view.setUint16(30 + nameLen + 2, extraLen - 4, true);
+                if (extraLen >= 6) view.setUint16(30 + nameLen + 4, align, true);
+            }
 
             view.setUint32(0, 0x04034b50, true);
             view.setUint16(4, 20, true); // version needed to extract = 2.0

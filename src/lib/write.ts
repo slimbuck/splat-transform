@@ -23,7 +23,7 @@ import { writeSplatStreaming } from './writers/write-splat-streaming';
  * - `lod` - Multi-LOD format with chunked data
  * - `html` - Self-contained HTML viewer (separate assets)
  * - `html-bundle` - Self-contained HTML viewer (all assets embedded)
- * - `voxel` - Sparse voxel octree format for collision detection
+ * - `voxel` - Sparse voxel octree format for collision detection (`.voxel.json` pair or `.voxel` bundle)
  * - `image` - Rasterized RGBA image (lossless WebP) rendered from a camera view
  */
 type OutputFormat =
@@ -60,7 +60,7 @@ const getOutputFormat = (filename: string, options: Options): OutputFormat => {
 
     if (lowerFilename.endsWith('.csv')) {
         return 'csv';
-    } else if (lowerFilename.endsWith('.voxel.json')) {
+    } else if (lowerFilename.endsWith('.voxel.json') || lowerFilename.endsWith('.voxel')) {
         return 'voxel';
     } else if (lowerFilename.endsWith('lod-meta.json')) {
         return 'lod';
@@ -246,6 +246,7 @@ const writeSource = async (writeSourceOptions: WriteSourceOptions, fs: FileSyste
             await writeVoxel(
                 {
                     filename,
+                    format: options.voxelFormat,
                     dataTable,
                     voxelResolution: options.voxelResolution,
                     opacityCutoff: options.opacityCutoff,

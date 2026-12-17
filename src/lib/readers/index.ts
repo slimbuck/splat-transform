@@ -6,4 +6,6 @@ export { readPly } from './read-ply';
 export type { PlyData } from './read-ply';
 export { readSog, readSogSource, statSogSource } from './read-sog';
 export { readSplat } from './read-splat';
+export { readVoxel } from './read-voxel';
+export type { VoxelData, VoxelMetadataV2, VoxelGeneration, VoxelFrame, VoxelOutside, VoxelRoot } from './read-voxel';
 export { readSpz, statSpzSource } from './read-spz';

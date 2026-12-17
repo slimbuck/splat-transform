@@ -195,6 +195,7 @@ const cliOptionsConfig = {
     'voxel-external-fill': { type: 'string' },
     'voxel-floor-fill': { type: 'string' },
     'voxel-carve': { type: 'string' },
+    'voxel-format': { type: 'string' },
     'seed-pos': { type: 'string', default: '' },
     'collision-mesh': { type: 'string' },
     projection: { type: 'string' },
@@ -510,6 +511,11 @@ const parseArguments = async () => {
         navSeed = { x: 0, y: 0, z: 0 };
     }
 
+    const voxelFormat = v['voxel-format'];
+    if (voxelFormat !== undefined && voxelFormat !== '1.1' && voxelFormat !== '2') {
+        throw new Error(`Invalid voxel-format value: ${voxelFormat}. Must be 1.1 or 2.`);
+    }
+
     const collisionMesh = parseCollisionMesh(v['collision-mesh']);
     const spzVersion = parseInteger(v['spz-version']);
     if (spzVersion !== 3 && spzVersion !== 4) {
@@ -710,6 +716,7 @@ const parseArguments = async () => {
         ...(v['sh-palette-size'] !== undefined ? { sogPaletteSize: parseInteger(v['sh-palette-size']) } : {}),
         shColorError: parseNumber(v['sh-color-error'], 0.01),
         voxelResolution,
+        voxelFormat: voxelFormat as '1.1' | '2' | undefined,
         opacityCutoff,
         navExteriorRadius,
         floorFill,
@@ -969,7 +976,7 @@ SUPPORTED INPUTS
     .mjs generators are local-only).
 
 SUPPORTED OUTPUTS
-    .ply   .compressed.ply   .sog   .spz   meta.json   lod-meta.json   .glb   .csv   .html   .voxel.json   .webp   null
+    .ply   .compressed.ply   .sog   .spz   meta.json   lod-meta.json   .glb   .csv   .html   .voxel.json   .voxel   .webp   null
 
 ACTIONS (executed in order; can be repeated)
     -t, --translate        <x,y,z>          Translate Gaussians by (x, y, z)
@@ -1060,9 +1067,10 @@ LOD OUTPUT (lod-meta.json)
         --lod-chunk-min    <n>              Gaussians in K below which a chunk is not split for extent. Default: 8
         --lod-file-count   <n,n,...>        Gaussians in K per LOD file, per level from finest; the last repeats. Default: --lod-chunk-count
 
-VOXEL OUTPUT (.voxel.json)
-        --voxel-size       <n>              Voxel size for .voxel.json. Default: 0.05
-        --voxel-opacity    <n>              Voxel opacity threshold for .voxel.json. Default: 0.1
+VOXEL OUTPUT (.voxel.json pair, or .voxel bundle which is always v2)
+        --voxel-format     <1.1|2>          Format version for .voxel.json output. Default: 1.1
+        --voxel-size       <n>              Voxel size for voxel output. Default: 0.05
+        --voxel-opacity    <n>              Voxel opacity threshold for voxel output. Default: 0.1
         --voxel-external-fill [size]        Fill exterior voxels via boundary flood fill (interior scenes). Default: 1.6
         --voxel-floor-fill [size]           Fill columns upward from bottom (exterior scenes). Default: 1.6
         --voxel-carve [h,r]                 Carve navigable space using capsule flood fill from seed. Default: 1.6,0.2

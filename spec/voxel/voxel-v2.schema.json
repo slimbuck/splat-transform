@@ -1,0 +1,96 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/playcanvas/splat-transform/spec/voxel/voxel-v2.schema.json",
+    "title": "Voxel format v2 metadata (.voxel.json)",
+    "type": "object",
+    "required": [
+        "version",
+        "asset",
+        "frame",
+        "outside",
+        "voxelSize",
+        "originBlock",
+        "blocks",
+        "root",
+        "numInteriorNodes",
+        "numMixedLeaves",
+        "numNodes",
+        "binByteLength"
+    ],
+    "properties": {
+        "version": { "type": "string", "pattern": "^2\\.\\d+$" },
+        "asset": {
+            "type": "object",
+            "required": ["generator"],
+            "properties": { "generator": { "type": "string" } }
+        },
+        "frame": { "const": "playcanvas" },
+        "outside": { "enum": ["empty", "solid"] },
+        "voxelSize": { "type": "number", "exclusiveMinimum": 0 },
+        "originBlock": {
+            "type": "array",
+            "items": { "type": "integer" },
+            "minItems": 3,
+            "maxItems": 3
+        },
+        "blocks": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 1 },
+            "minItems": 3,
+            "maxItems": 3
+        },
+        "root": { "enum": ["empty", "solid", "interior"] },
+        "numInteriorNodes": { "type": "integer", "minimum": 0 },
+        "numMixedLeaves": { "type": "integer", "minimum": 0 },
+        "numNodes": { "type": "integer", "minimum": 0 },
+        "binByteLength": { "type": "integer", "minimum": 0 },
+        "generation": {
+            "type": "object",
+            "properties": {
+                "opacityCutoff": { "type": "number" },
+                "exteriorFill": {
+                    "oneOf": [
+                        { "type": "null" },
+                        { "type": "object", "required": ["radius"], "properties": { "radius": { "type": "number" } } }
+                    ]
+                },
+                "floorFill": {
+                    "oneOf": [
+                        { "type": "null" },
+                        { "type": "object", "required": ["dilation"], "properties": { "dilation": { "type": "number" } } }
+                    ]
+                },
+                "carve": {
+                    "oneOf": [
+                        { "type": "null" },
+                        {
+                            "type": "object",
+                            "required": ["height", "radius"],
+                            "properties": { "height": { "type": "number" }, "radius": { "type": "number" } }
+                        }
+                    ]
+                },
+                "seed": {
+                    "oneOf": [
+                        { "type": "null" },
+                        { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    ]
+                }
+            }
+        },
+        "source": {
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer", "minimum": 0 },
+                "bounds": {
+                    "type": "object",
+                    "required": ["min", "max"],
+                    "properties": {
+                        "min": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "max": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    }
+                }
+            }
+        }
+    }
+}

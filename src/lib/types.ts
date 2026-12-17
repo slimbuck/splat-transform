@@ -91,6 +91,9 @@ type Options = {
     /** Size of each voxel in world units for voxel output. Default: 0.05 */
     voxelResolution?: number;
 
+    /** Format version for `.voxel.json` output: `'1.1'` or `'2'`. `.voxel` bundles are always v2. Default: '1.1' */
+    voxelFormat?: '1.1' | '2';
+
     /** Opacity threshold for solid voxels - voxels below this are considered empty. Default: 0.1 */
     opacityCutoff?: number;
 
