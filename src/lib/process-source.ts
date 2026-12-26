@@ -12,7 +12,8 @@ import {
     mapSource,
     mortonOrder,
     permuteSource,
-    reduceBandsSource
+    reduceBandsSource,
+    splatLightingSource
 } from './ops';
 import { processDataTable } from './process';
 import type { ProcessAction, ProcessOptions } from './process';
@@ -35,6 +36,7 @@ const SOURCE_ACTION_KINDS: ReadonlySet<ProcessAction['kind']> = new Set([
     'filterSphere',
     'filterBands',
     'mortonOrder',
+    'splatLighting',
     'stats',
     'info',
     'param'
@@ -112,6 +114,9 @@ const processSource = async (
                 src = permuteSource(src, await mortonOrder(src, pool));
                 break;
             }
+            case 'splatLighting':
+                src = await splatLightingSource(src, pool);
+                break;
             case 'stats':
                 // One streaming pass per LOD; no materialization. Reflects the
                 // source's current, unbaked values — matching processDataTable

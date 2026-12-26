@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Vec3 } from 'playcanvas';
 
 import { MemoryFileSystem } from '../../../src/lib/index.js';
+import { encodeRGBP } from '../../../src/lib/voxel/block-colour.js';
 import { BlockMaskBuffer } from '../../../src/lib/voxel/block-mask-buffer.js';
 import { buildSparseOctreeFromBuffer } from '../../../src/lib/writers/sparse-octree.js';
 import { writeOctreeFiles } from '../../../src/lib/writers/write-voxel.js';
@@ -93,6 +94,12 @@ const fixtures = [
 
 const voxelSize = 0.25;
 
+const blockOf = (f, bx, by, bz) => {
+    const [nbx, nby, nbz] = f.blocks;
+    if (bx < 0 || by < 0 || bz < 0 || bx >= nbx || by >= nby || bz >= nbz) return null;
+    return f.fill(bx, by, bz);
+};
+
 const build = (f) => {
     const [nbx, nby, nbz] = f.blocks;
     const buffer = new BlockMaskBuffer();
@@ -165,5 +172,94 @@ writeFileSync(
     join(outDir, 'two-level-v1.expected.json'),
     `${JSON.stringify(expected({ ...twoLevel, description: `${twoLevel.description} Written as a legacy v1.1 pair.` }, legacyFiles, '1.1', solidVoxels))}\n`
 );
+
+// collision plus lighting: the outside-solid room for collision, and a separate lighting grid with
+// its own origin (a collapsed solid node, a mixed floor, two mixed blocks), RGBP colours for every
+// block a ray can hit, and a 4x4 distant map with covered, black-covered and uncovered texels
+const lightingDef = {
+    blocks: [4, 3, 4],
+    originBlock: [-1, 0, -1],
+    fill: (bx, by, bz) => {
+        if (bx < 2 && by < 2 && bz < 2) return 'solid';
+        if (by === 0) return FLOOR;
+        if (bx === 3 && by === 1 && bz === 3) return DIAGONAL;
+        if (bx === 2 && by === 2 && bz === 1) return CORNER;
+        return null;
+    }
+};
+{
+    const room = fixtures.find(f => f.name === 'outside-solid');
+    const collision = build(room);
+    const light = build(lightingDef);
+    const [nbx, nby, nbz] = lightingDef.blocks;
+
+    // a block a ray can hit: mixed, or solid with a face neighbour that isn't solid (outside is empty)
+    const keys = [];
+    const colorList = [];
+    for (let bz = 0; bz < nbz; bz++) {
+        for (let by = 0; by < nby; by++) {
+            for (let bx = 0; bx < nbx; bx++) {
+                const v = lightingDef.fill(bx, by, bz);
+                if (!v) continue;
+                if (v === 'solid') {
+                    const n = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+                    if (n.every(([dx, dy, dz]) => blockOf(lightingDef, bx + dx, by + dy, bz + dz) === 'solid')) continue;
+                }
+                // a bright colour above 1 on the first block exercises the shared multiplier
+                const linear = keys.length === 0 ? [3, 1.5, 0.2] : [(bx + 1) / 5, (by + 1) / 4, (bz + 1) / 5];
+                keys.push(bx + nbx * (by + nby * bz));
+                colorList.push({ block: [bx, by, bz], linear });
+            }
+        }
+    }
+    const colors = new Uint8Array(keys.length * 4);
+    colorList.forEach((c, i) => {
+        encodeRGBP(c.linear[0], c.linear[1], c.linear[2], colors, i * 4);
+        c.rgbp = [...colors.subarray(i * 4, i * 4 + 4)];
+    });
+
+    const size = 4;
+    const distant = new Uint8Array(size * size * 4);
+    const texels = [];
+    for (let j = 0; j < size; j++) {
+        for (let i = 0; i < size; i++) {
+            const o = (j * size + i) * 4;
+            if (i >= 1 && i <= 2 && j >= 1 && j <= 2) encodeRGBP(0.3, 0.5, 0.9, distant, o);
+            else if (i === 0 && j === 0) encodeRGBP(0, 0, 0, distant, o);
+            // the octahedral direction of the texel centre, per the spec
+            let x = (2 * (i + 0.5)) / size - 1;
+            let z = (2 * (j + 0.5)) / size - 1;
+            const y = 1 - Math.abs(x) - Math.abs(z);
+            if (y < 0) [x, z] = [(1 - Math.abs(z)) * (x >= 0 ? 1 : -1), (1 - Math.abs(x)) * (z >= 0 ? 1 : -1)];
+            const len = Math.hypot(x, y, z);
+            const rgbp = [...distant.subarray(o, o + 4)];
+            texels.push({ i, j, direction: [x / len, y / len, z / len], covered: rgbp.some(b => b !== 0), rgbp });
+        }
+    }
+
+    const files = await emit('lighting.voxel.json', collision.octree, {
+        format: '2',
+        outside: 'solid',
+        lighting: {
+            octree: light.octree,
+            colors: { keys: Uint32Array.from(keys), colors },
+            distant,
+            distantSize: size
+        }
+    });
+    writeFileSync(
+        join(outDir, 'lighting.expected.json'),
+        `${JSON.stringify({
+            ...expected({ ...room, description: 'The outside-solid room for collision, plus lighting voxels on their own grid, RGBP block colours and a 4x4 distant map.' }, files, '2.0', collision.solidVoxels),
+            lighting: {
+                originBlock: lightingDef.originBlock,
+                blocks: lightingDef.blocks,
+                solidVoxels: light.solidVoxels,
+                colors: colorList,
+                distant: { size, texels }
+            }
+        })}\n`
+    );
+}
 
 console.log('fixtures written to', outDir);

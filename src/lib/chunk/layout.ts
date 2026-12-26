@@ -131,6 +131,12 @@ type ExtraColumn = {
 };
 
 /**
+ * Extra columns holding a direction, xyz: unlike other extra columns, a transform's rotation turns
+ * them (its translation and scale don't). The bent normal the `splatLighting` action adds.
+ */
+const DIRECTION_COLUMNS: readonly (readonly [string, string, string])[] = [['light_nx', 'light_ny', 'light_nz']];
+
+/**
  * Name of the PLY property (and DataTable column) holding true opacity `A`,
  * linear and unclamped, in place of the `opacity` logit, which cannot carry
  * opacity above 1. A PLY file carries one or the other; a reader finding
@@ -163,6 +169,7 @@ export {
     type LayerLayout,
     type ExtraColumn,
     SH_REST_COUNTS,
+    DIRECTION_COLUMNS,
     OPACITY_LINEAR_COLUMN,
     POSITION_STRIDE,
     GEOMETRIC_STRIDE,

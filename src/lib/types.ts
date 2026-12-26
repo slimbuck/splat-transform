@@ -94,6 +94,9 @@ type Options = {
     /** Format version for `.voxel.json` output: `'1.1'` or `'2'`. `.voxel` bundles are always v2. Default: '1.1' */
     voxelFormat?: '1.1' | '2';
 
+    /** Write lighting voxels (colour + distant map) with v2 voxel output. Default: true */
+    voxelLighting?: boolean;
+
     /** Opacity threshold for solid voxels - voxels below this are considered empty. Default: 0.1 */
     opacityCutoff?: number;
 

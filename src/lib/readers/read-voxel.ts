@@ -40,6 +40,68 @@ interface VoxelGeneration {
 }
 
 /**
+ * Lighting metadata (v2): a second octree at the collision grid's voxel size, a colour per block
+ * a ray can hit, and an optional distant map, all in `.voxel.light.bin`.
+ */
+interface VoxelLightingInfo {
+    /** Lighting grid min corner in blocks. */
+    originBlock: [number, number, number];
+
+    /** Lighting grid size in blocks. */
+    blocks: [number, number, number];
+
+    /** Type of the lighting octree root. */
+    root: VoxelRoot;
+
+    /** Number of interior nodes in the lighting octree. */
+    numInteriorNodes: number;
+
+    /** Number of mixed leaves in the lighting octree. */
+    numMixedLeaves: number;
+
+    /** Total number of nodes in the rebuilt lighting node array. */
+    numNodes: number;
+
+    /** Block colours: `rgbp` is PlayCanvas RGBP, 4 bytes per block. */
+    color: { codec: 'rgbp'; count: number };
+
+    /** Distant map (octahedral, RGBP texels, all-zero = uncovered), or null. */
+    distant: { codec: 'rgbp'; mapping: 'octahedral'; size: number } | null;
+
+    /** Byte length of the `.voxel.light.bin`. */
+    byteLength: number;
+}
+
+/**
+ * Decoded lighting part of a v2 file.
+ */
+interface VoxelLightingData {
+    /** Lighting grid min corner in blocks. */
+    originBlock: [number, number, number];
+
+    /** Lighting grid size in blocks. */
+    blocks: [number, number, number];
+
+    /** Lighting octree depth in block levels. */
+    treeDepth: number;
+
+    /** Lighting octree nodes, in the same in-memory layout as {@link VoxelData.nodes}. */
+    nodes: Uint32Array;
+
+    /** Lighting octree mixed-leaf masks. */
+    leafData: Uint32Array;
+
+    /** Sorted block keys `bx + nbx * (by + nby * bz)`, local to the lighting grid. */
+    keys: Uint32Array;
+
+    /** RGBP colours, 4 bytes per key. */
+    colors: Uint8Array;
+
+    /** Distant map, `size² × 4` RGBP bytes in rows along z, or null. */
+    distant: { size: number; data: Uint8Array } | null;
+}
+
+/**
  * Metadata of a v2 `.voxel.json` file.
  */
 interface VoxelMetadataV2 {
@@ -78,6 +140,9 @@ interface VoxelMetadataV2 {
 
     /** Expected byte length of the `.voxel.bin`. */
     binByteLength: number;
+
+    /** Present when the file has lighting voxels in a `.voxel.light.bin`. */
+    lighting?: VoxelLightingInfo;
 
     /** Settings the voxels were generated with. */
     generation?: VoxelGeneration;
@@ -119,6 +184,9 @@ interface VoxelData {
 
     /** Mixed-leaf voxel masks. */
     leafData: Uint32Array;
+
+    /** Lighting voxels, when the file has them and the lighting bytes were passed. */
+    lighting?: VoxelLightingData;
 }
 
 const popcount8 = (v: number): number => {
@@ -225,7 +293,113 @@ const decodeVoxelTopology = (
     return nodes;
 };
 
-const readV2 = (metadata: VoxelMetadataV2, bin: Uint8Array): VoxelData => {
+/**
+ * Rebuild an octree's node array from its root type, counts and topology bytes.
+ *
+ * @param root - Root type.
+ * @param counts - Node counts from the metadata.
+ * @param counts.numInteriorNodes - Interior nodes.
+ * @param counts.numMixedLeaves - Mixed leaves.
+ * @param counts.numNodes - Total nodes.
+ * @param topology - The topology bytes.
+ * @param treeDepth - Octree depth in block levels.
+ * @returns The node array.
+ * @ignore
+ */
+const decodeOctree = (
+    root: VoxelRoot,
+    counts: { numInteriorNodes: number; numMixedLeaves: number; numNodes: number },
+    topology: Uint8Array,
+    treeDepth: number
+): Uint32Array => {
+    const { numInteriorNodes, numMixedLeaves, numNodes } = counts;
+    if (root === 'empty') {
+        if (numNodes !== 0 || numInteriorNodes !== 0 || numMixedLeaves !== 0) {
+            throw new Error('readVoxel: empty root with non-zero counts');
+        }
+        return new Uint32Array(0);
+    }
+    if (root === 'solid') {
+        if (numNodes !== 1 || numInteriorNodes !== 0 || numMixedLeaves !== 0) {
+            throw new Error('readVoxel: solid root with unexpected counts');
+        }
+        return new Uint32Array([SOLID_LEAF]);
+    }
+    if (root === 'interior') {
+        if (numInteriorNodes === 0) {
+            throw new Error('readVoxel: interior root with no interior nodes');
+        }
+        return decodeVoxelTopology(topology, numInteriorNodes, numNodes, numMixedLeaves, treeDepth);
+    }
+    throw new Error(`readVoxel: invalid root ${JSON.stringify(root)}`);
+};
+
+/**
+ * Decode a `.voxel.light.bin`: the lighting octree (leaf masks, topology), padding to a 4-byte
+ * boundary, RGBP colours, the distant map, then the sorted block keys as LEB128 deltas.
+ *
+ * @param info - The metadata's `lighting` field.
+ * @param bytes - The lighting file bytes.
+ * @returns The decoded lighting part.
+ * @ignore
+ */
+const decodeVoxelLighting = (info: VoxelLightingInfo, bytes: Uint8Array): VoxelLightingData => {
+    if (info.color?.codec !== 'rgbp') {
+        throw new Error(`readVoxel: unknown lighting colour codec ${JSON.stringify(info.color?.codec)}`);
+    }
+    if (info.distant && (info.distant.codec !== 'rgbp' || info.distant.mapping !== 'octahedral')) {
+        throw new Error('readVoxel: unknown distant map encoding');
+    }
+    if (bytes.byteLength !== info.byteLength) {
+        throw new Error(
+            `readVoxel: .voxel.light.bin is ${bytes.byteLength} bytes, metadata expects ${info.byteLength}`
+        );
+    }
+    const blocks = info.blocks.slice(0, 3) as [number, number, number];
+    const treeDepth = voxelTreeDepth(blocks);
+    const masksBytes = info.numMixedLeaves * 8;
+    const treeBytes = masksBytes + info.numInteriorNodes * 2;
+    const nodes = decodeOctree(info.root, info, bytes.subarray(masksBytes, treeBytes), treeDepth);
+
+    const { count } = info.color;
+    const colorOffset = (treeBytes + 3) & ~3;
+    const distantSize = info.distant ? info.distant.size : 0;
+    const distantOffset = colorOffset + count * 4;
+    let p = distantOffset + distantSize * distantSize * 4;
+    if (p > bytes.length) throw new Error('readVoxel: .voxel.light.bin is too short for its counts');
+    const keys = new Uint32Array(count);
+    let prev = 0;
+    for (let i = 0; i < count; i++) {
+        let v = 0;
+        let mul = 1;
+        let b;
+        do {
+            if (p >= bytes.length) throw new Error('readVoxel: truncated lighting keys');
+            b = bytes[p++];
+            v += (b & 127) * mul;
+            mul *= 128;
+        } while (b & 128);
+        prev += v;
+        if (i > 0 && v === 0) throw new Error('readVoxel: lighting keys are not strictly increasing');
+        if (prev > 0xffffffff) throw new Error('readVoxel: lighting key exceeds 32 bits');
+        keys[i] = prev;
+    }
+    if (p !== bytes.length) throw new Error('readVoxel: trailing bytes after lighting keys');
+    return {
+        originBlock: info.originBlock.slice(0, 3) as [number, number, number],
+        blocks,
+        treeDepth,
+        nodes,
+        leafData: u32View(bytes, 0, info.numMixedLeaves * 2),
+        keys,
+        colors: bytes.subarray(colorOffset, colorOffset + count * 4),
+        distant: info.distant
+            ? { size: distantSize, data: bytes.subarray(distantOffset, distantOffset + distantSize * distantSize * 4) }
+            : null
+    };
+};
+
+const readV2 = (metadata: VoxelMetadataV2, bin: Uint8Array, lightBin?: Uint8Array): VoxelData => {
     if (metadata.frame !== 'playcanvas') {
         throw new Error(`readVoxel: unknown frame ${JSON.stringify(metadata.frame)}`);
     }
@@ -238,39 +412,19 @@ const readV2 = (metadata: VoxelMetadataV2, bin: Uint8Array): VoxelData => {
                 'The two files are probably from different exports.'
         );
     }
-    const { numInteriorNodes, numMixedLeaves, numNodes, root } = metadata;
+    const { numInteriorNodes, numMixedLeaves } = metadata;
     const masksBytes = numMixedLeaves * 8;
     if (masksBytes + numInteriorNodes * 2 !== bin.byteLength) {
         throw new Error('readVoxel: counts do not match the binary size');
     }
     const blocks = metadata.blocks.slice(0, 3) as [number, number, number];
     const treeDepth = voxelTreeDepth(blocks);
-
-    let nodes: Uint32Array;
-    if (root === 'empty') {
-        if (numNodes !== 0 || numInteriorNodes !== 0 || numMixedLeaves !== 0) {
-            throw new Error('readVoxel: empty root with non-zero counts');
-        }
-        nodes = new Uint32Array(0);
-    } else if (root === 'solid') {
-        if (numNodes !== 1 || numInteriorNodes !== 0 || numMixedLeaves !== 0) {
-            throw new Error('readVoxel: solid root with unexpected counts');
-        }
-        nodes = new Uint32Array([SOLID_LEAF]);
-    } else if (root === 'interior') {
-        if (numInteriorNodes === 0) {
-            throw new Error('readVoxel: interior root with no interior nodes');
-        }
-        nodes = decodeVoxelTopology(
-            bin.subarray(masksBytes, masksBytes + numInteriorNodes * 2),
-            numInteriorNodes,
-            numNodes,
-            numMixedLeaves,
-            treeDepth
-        );
-    } else {
-        throw new Error(`readVoxel: invalid root ${JSON.stringify(root)}`);
-    }
+    const nodes = decodeOctree(
+        metadata.root,
+        metadata,
+        bin.subarray(masksBytes, masksBytes + numInteriorNodes * 2),
+        treeDepth
+    );
 
     return {
         version: metadata.version,
@@ -281,7 +435,8 @@ const readV2 = (metadata: VoxelMetadataV2, bin: Uint8Array): VoxelData => {
         blocks,
         treeDepth,
         nodes,
-        leafData: u32View(bin, 0, numMixedLeaves * 2)
+        leafData: u32View(bin, 0, numMixedLeaves * 2),
+        ...(metadata.lighting && lightBin ? { lighting: decodeVoxelLighting(metadata.lighting, lightBin) } : {})
     };
 };
 
@@ -332,6 +487,7 @@ const readV1 = (metadata: VoxelMetadataV1, bin: Uint8Array): VoxelData => {
  *
  * @param metadata - The parsed `.voxel.json`, or its text.
  * @param bin - The `.voxel.bin` bytes.
+ * @param lightBin - The `.voxel.light.bin` bytes, when the metadata has `lighting` and it is wanted.
  * @returns The decoded voxel data.
  * @throws Error if the version is unsupported or the files don't match.
  * @example
@@ -341,11 +497,11 @@ const readV1 = (metadata: VoxelMetadataV1, bin: Uint8Array): VoxelData => {
  * console.log(data.blocks, data.nodes.length);
  * ```
  */
-const readVoxel = (metadata: string | object, bin: Uint8Array): VoxelData => {
+const readVoxel = (metadata: string | object, bin: Uint8Array, lightBin?: Uint8Array): VoxelData => {
     const meta = (typeof metadata === 'string' ? JSON.parse(metadata) : metadata) as { version?: unknown };
     const [major, minor] = parseVersion(meta.version);
     if (major === 2) {
-        return readV2(meta as VoxelMetadataV2, bin);
+        return readV2(meta as VoxelMetadataV2, bin, lightBin);
     }
     if (major === 1 && minor >= 1) {
         return readV1(meta as VoxelMetadataV1, bin);
@@ -354,4 +510,13 @@ const readVoxel = (metadata: string | object, bin: Uint8Array): VoxelData => {
 };
 
 export { readVoxel, decodeVoxelTopology, voxelTreeDepth, SOLID_LEAF };
-export type { VoxelData, VoxelMetadataV2, VoxelGeneration, VoxelFrame, VoxelOutside, VoxelRoot };
+export type {
+    VoxelData,
+    VoxelMetadataV2,
+    VoxelGeneration,
+    VoxelFrame,
+    VoxelOutside,
+    VoxelRoot,
+    VoxelLightingInfo,
+    VoxelLightingData
+};

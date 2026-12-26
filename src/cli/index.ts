@@ -196,6 +196,8 @@ const cliOptionsConfig = {
     'voxel-floor-fill': { type: 'string' },
     'voxel-carve': { type: 'string' },
     'voxel-format': { type: 'string' },
+    // negated as --no-voxel-lighting (parseArgs allowNegative)
+    'voxel-lighting': { type: 'boolean' },
     'seed-pos': { type: 'string', default: '' },
     'collision-mesh': { type: 'string' },
     projection: { type: 'string' },
@@ -243,7 +245,8 @@ const cliOptionsConfig = {
     'tag-lod': { type: 'string', short: 'l', multiple: true },
     stats: { type: 'string', multiple: true },
     info: { type: 'string', multiple: true },
-    'morton-order': { type: 'boolean', short: 'm', multiple: true }
+    'morton-order': { type: 'boolean', short: 'm', multiple: true },
+    'splat-lighting': { type: 'boolean', multiple: true }
 } as const;
 
 const stringOptionNames = new Set(
@@ -717,6 +720,7 @@ const parseArguments = async () => {
         shColorError: parseNumber(v['sh-color-error'], 0.01),
         voxelResolution,
         voxelFormat: voxelFormat as '1.1' | '2' | undefined,
+        voxelLighting: v['voxel-lighting'] !== false,
         opacityCutoff,
         navExteriorRadius,
         floorFill,
@@ -885,6 +889,11 @@ const parseArguments = async () => {
                         kind: 'mortonOrder'
                     });
                     break;
+                case 'splat-lighting':
+                    current.processActions.push({
+                        kind: 'splatLighting'
+                    });
+                    break;
                 case 'decimate':
                 case 'decimate-adaptive': {
                     const value = t.value.trim();
@@ -1003,6 +1012,9 @@ ACTIONS (executed in order; can be repeated)
         --stats            [text|json]      Print file info, per-column statistics and the fill/overdraw ratio to stdout. Default: text
         --info             [text|json]      Print structural metadata (format, per-LOD counts, extra columns) to stdout. Default: text
     -m, --morton-order                      Reorder Gaussians by Morton code (Z-order curve)
+        --splat-lighting                    Add bent normals and ambient occlusion (light_nx, light_ny, light_nz,
+                                              light_ao) for lighting one object at runtime; .sog stores
+                                              them as one blind texture. For an object, not a scene
 
 GENERAL
     -h, --help                              Show this help and exit
@@ -1069,6 +1081,7 @@ LOD OUTPUT (lod-meta.json)
 
 VOXEL OUTPUT (.voxel.json pair, or .voxel bundle which is always v2)
         --voxel-format     <1.1|2>          Format version for .voxel.json output. Default: 1.1
+        --no-voxel-lighting                 Skip the lighting voxels (colour + distant map) in v2 output.
         --voxel-size       <n>              Voxel size for voxel output. Default: 0.05
         --voxel-opacity    <n>              Voxel opacity threshold for voxel output. Default: 0.1
         --voxel-external-fill [size]        Fill exterior voxels via boundary flood fill (interior scenes). Default: 1.6
@@ -1595,6 +1608,36 @@ const main = async () => {
             }
 
             logger.info(`${fmtCount(combined.meta.numGaussians)} gaussians · ${combined.meta.shBands} SH bands`);
+
+            // Voxel lighting renders what filter-cluster removed into its distant map, so the
+            // writer also gets the scene processed without filter-cluster.
+            let voxelDistantSource: ChunkSource | undefined;
+            const notClusterOrDecimate = (a: ProcessAction) => a.kind !== 'decimate' && a.kind !== 'filterCluster';
+            if (
+                outputFormat === 'voxel' &&
+                options.voxelLighting !== false &&
+                (options.voxelFormat === '2' || outputFilename.toLowerCase().endsWith('.voxel')) &&
+                [...inputArgs.flatMap((a) => a.processActions), ...outputArg.processActions].some(
+                    (a) => a.kind === 'filterCluster'
+                )
+            ) {
+                const unclustered: ChunkSource[] = [];
+                for (const inputArg of inputArgs) {
+                    let src = await openInput(inputArg);
+                    if (src.meta.numLods > 1) {
+                        src = selectLod(src, resolveLodLevels(options.lodSelect, src.meta.numLods)[0] ?? 0);
+                    }
+                    const actions = stripLodTags(inputArg.processActions).filter(notClusterOrDecimate);
+                    unclustered.push(await processSourceBridged(src, actions, pool, processOptions));
+                }
+                voxelDistantSource = await processSourceBridged(
+                    await combineSources(unclustered),
+                    stripLodTags(outputArg.processActions).filter(notClusterOrDecimate),
+                    pool,
+                    processOptions
+                );
+            }
+
             if (outputFormat !== null) {
                 // null output: process for side-effects (e.g. --stats), skip the write
                 await writeSource(
@@ -1604,12 +1647,14 @@ const main = async () => {
                         source: combined,
                         pool,
                         options,
-                        createDevice: deviceCreator
+                        createDevice: deviceCreator,
+                        voxelDistantSource
                     },
                     new NodeFileSystem()
                 );
             }
 
+            await voxelDistantSource?.close();
             await combined.close();
             phase.end();
             reportDone();

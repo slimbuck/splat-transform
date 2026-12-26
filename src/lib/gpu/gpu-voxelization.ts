@@ -591,6 +591,26 @@ class GpuVoxelization {
     }
 
     /**
+     * The uploaded Gaussian buffer, for passes that evaluate the same Gaussians (block colour).
+     *
+     * @returns The buffer, or null before uploadAllGaussians.
+     * @ignore
+     */
+    get gaussians(): StorageBuffer | null {
+        return this.gaussianBuffer;
+    }
+
+    /**
+     * The graphics device the voxelization runs on.
+     *
+     * @returns The device.
+     * @ignore
+     */
+    get graphicsDevice(): GraphicsDevice {
+        return this.device;
+    }
+
+    /**
      * Destroy GPU resources.
      */
     destroy(): void {

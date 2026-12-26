@@ -173,6 +173,11 @@ type WriteSourceOptions = {
     options: Options;
     /** Optional function to create a GPU device. */
     createDevice?: DeviceCreator;
+    /**
+     * Voxel output only: the splat before filters that remove distant content (such as
+     * filter-cluster), for the lighting's distant map. Default: `source`.
+     */
+    voxelDistantSource?: ChunkSource;
 };
 
 /**
@@ -247,6 +252,9 @@ const writeSource = async (writeSourceOptions: WriteSourceOptions, fs: FileSyste
                 {
                     filename,
                     format: options.voxelFormat,
+                    lighting: options.voxelLighting,
+                    lightingSource: source.meta.availableLayers.has('color') ? { source, pool } : undefined,
+                    distantSource: writeSourceOptions.voxelDistantSource,
                     dataTable,
                     voxelResolution: options.voxelResolution,
                     opacityCutoff: options.opacityCutoff,

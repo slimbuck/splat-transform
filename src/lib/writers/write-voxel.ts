@@ -1,6 +1,8 @@
 import { basename } from 'pathe';
 import { Vec3 } from 'playcanvas';
 
+import { OPACITY_LINEAR_COLUMN } from '../chunk';
+import type { ChunkDataPool, ChunkSource } from '../chunk';
 import {
     Column,
     DataTable,
@@ -14,15 +16,25 @@ import { GpuDilation, GpuVoxelization } from '../gpu';
 import { writeFile, ZipFileSystem } from '../io/write';
 import type { FileSystem } from '../io/write';
 import { voxelTreeDepth } from '../readers/read-voxel';
-import type { VoxelGeneration, VoxelMetadataV2, VoxelOutside, VoxelRoot } from '../readers/read-voxel';
+import type {
+    VoxelGeneration,
+    VoxelLightingInfo,
+    VoxelMetadataV2,
+    VoxelOutside,
+    VoxelRoot
+} from '../readers/read-voxel';
 import { GaussianBVH } from '../spatial';
 import type { CollisionMeshShape, DeviceCreator } from '../types';
 import { fmtCount, logger, Transform } from '../utils';
 import { version } from '../version';
 import { filterAndFillBlocks, alignGridBounds, carve, fillExterior, fillFloor, voxelizeToBuffer } from '../voxel';
 import type { NavSeed } from '../voxel';
-import type { BlockMaskBuffer } from '../voxel/block-mask-buffer';
+import { bufferOccupancy, colourFinalGrid, measureBlockColours } from '../voxel/block-colour';
+import type { MeasuredColours, VoxelColors } from '../voxel/block-colour';
+import { BlockMaskBuffer } from '../voxel/block-mask-buffer';
+import { renderDistantMap } from '../voxel/distant-map';
 import { SparseVoxelGrid } from '../voxel/sparse-voxel-grid';
+import { buildBlockLookup } from '../voxel/voxel-query';
 
 import { buildCollisionMesh } from './collision-glb';
 import {
@@ -35,6 +47,9 @@ import type { SparseOctree } from './sparse-octree';
 import { logWrittenFile } from './utils';
 
 const MAX_MUTABLE_GRID_PEAK_BYTES = 1024 * 1024 * 1024;
+
+/** Distant map size in texels per side. */
+const DISTANT_MAP_SIZE = 64;
 
 type OccupiedBlockBounds = {
     minBx: number;
@@ -147,6 +162,19 @@ type WriteVoxelOptions = {
 
     /** Format version for .voxel.json output. .voxel bundles are always v2. Default: '1.1' */
     format?: VoxelFormat;
+
+    /** Write the lighting voxels (v2 only; needs `lightingSource`). Default: true */
+    lighting?: boolean;
+
+    /** The splat the data table was materialized from, streamed for its colour layer. */
+    lightingSource?: { source: ChunkSource; pool: ChunkDataPool };
+
+    /**
+     * The splat to take the distant map's Gaussians from: those whose centres lie outside the
+     * lighting grid. Pass the splat before filters that remove distant content (such as
+     * filter-cluster) so that content still lights the scene. Default: `lightingSource.source`.
+     */
+    distantSource?: ChunkSource;
 
     /** Gaussian splat data to voxelize */
     dataTable: DataTable;
@@ -374,6 +402,24 @@ type VoxelFileInfo = {
     generation?: VoxelGeneration;
     /** Number of Gaussians the voxels were generated from. */
     sourceCount?: number;
+    /** Lighting voxels (v2 only). */
+    lighting?: VoxelLighting;
+};
+
+/**
+ * The lighting part of a v2 file.
+ *
+ * @ignore
+ */
+type VoxelLighting = {
+    /** Lighting voxels, at the collision grid's voxel size. */
+    octree: SparseOctree;
+    /** Colour of every block a ray can hit, keyed in the lighting grid. */
+    colors: VoxelColors;
+    /** Distant map, `distantSize² × 4` RGBP bytes, or null. */
+    distant: Uint8Array | null;
+    /** Distant map size in texels per side. */
+    distantSize: number;
 };
 
 /**
@@ -435,14 +481,15 @@ const encodeVoxelV2 = (
 };
 
 /**
- * Build the v2 metadata and binary for an octree.
+ * Grid placement of an octree in blocks, checking the octree depth matches the grid size.
  *
- * @param octree - Sparse octree structure to write.
- * @param info - Extra information recorded in the metadata.
- * @returns The metadata and binary.
+ * @param octree - The octree.
+ * @returns Its origin and size in blocks.
  * @ignore
  */
-const buildVoxelV2 = (octree: SparseOctree, info: VoxelFileInfo): { metadata: VoxelMetadataV2; bin: Uint8Array } => {
+const gridPlacement = (
+    octree: SparseOctree
+): { originBlock: [number, number, number]; blocks: [number, number, number] } => {
     const blockSize = 4 * octree.voxelResolution;
     const min = octree.gridBounds.min;
     const max = octree.gridBounds.max;
@@ -461,8 +508,85 @@ const buildVoxelV2 = (octree: SparseOctree, info: VoxelFileInfo): { metadata: Vo
             `writeVoxel: octree depth ${octree.treeDepth} does not match the depth ${voxelTreeDepth(blocks)} derived from the grid size`
         );
     }
+    return { originBlock, blocks };
+};
 
+/**
+ * Encode the lighting binary: the lighting octree (leaf masks, then topology, as in the
+ * `.voxel.bin`), padding to a 4-byte boundary, the RGBP colours, the distant map, then the sorted
+ * block keys as LEB128 deltas from the previous key (the first from 0).
+ *
+ * @param lighting - The lighting part.
+ * @returns The `.voxel.light.bin` bytes and the metadata describing them.
+ * @ignore
+ */
+const encodeLighting = (lighting: VoxelLighting): { bin: Uint8Array; info: VoxelLightingInfo } => {
+    const { octree, colors, distant, distantSize } = lighting;
+    const { originBlock, blocks } = gridPlacement(octree);
+    const tree = encodeVoxelV2(octree.nodes, octree.leafData);
+    const { keys } = colors;
+
+    let keyBytes = 0;
+    let prev = 0;
+    for (let i = 0; i < keys.length; i++) {
+        let d = keys[i] - prev;
+        prev = keys[i];
+        do {
+            keyBytes++;
+            d = Math.floor(d / 128);
+        } while (d > 0);
+    }
+
+    const colorOffset = (tree.bin.byteLength + 3) & ~3;
+    const distantOffset = colorOffset + colors.colors.byteLength;
+    const keyOffset = distantOffset + (distant ? distant.byteLength : 0);
+    const bin = new Uint8Array(keyOffset + keyBytes);
+    bin.set(tree.bin, 0);
+    bin.set(colors.colors, colorOffset);
+    if (distant) bin.set(distant, distantOffset);
+    let p = keyOffset;
+    prev = 0;
+    for (let i = 0; i < keys.length; i++) {
+        let d = keys[i] - prev;
+        prev = keys[i];
+        while (d >= 128) {
+            bin[p++] = (d % 128) | 128;
+            d = Math.floor(d / 128);
+        }
+        bin[p++] = d;
+    }
+
+    return {
+        bin,
+        info: {
+            originBlock,
+            blocks,
+            root: tree.root,
+            numInteriorNodes: tree.numInteriorNodes,
+            numMixedLeaves: tree.numMixedLeaves,
+            numNodes: tree.numNodes,
+            color: { codec: 'rgbp', count: keys.length },
+            distant: distant ? { codec: 'rgbp', mapping: 'octahedral', size: distantSize } : null,
+            byteLength: bin.byteLength
+        }
+    };
+};
+
+/**
+ * Build the v2 metadata and binary for an octree.
+ *
+ * @param octree - Sparse octree structure to write.
+ * @param info - Extra information recorded in the metadata.
+ * @returns The metadata and binary.
+ * @ignore
+ */
+const buildVoxelV2 = (
+    octree: SparseOctree,
+    info: VoxelFileInfo
+): { metadata: VoxelMetadataV2; bin: Uint8Array; lightBin: Uint8Array | null } => {
+    const { originBlock, blocks } = gridPlacement(octree);
     const encoded = encodeVoxelV2(octree.nodes, octree.leafData);
+    const light = info.lighting ? encodeLighting(info.lighting) : null;
     const metadata: VoxelMetadataV2 = {
         version: '2.0',
         asset: {
@@ -478,6 +602,7 @@ const buildVoxelV2 = (octree: SparseOctree, info: VoxelFileInfo): { metadata: Vo
         numMixedLeaves: encoded.numMixedLeaves,
         numNodes: encoded.numNodes,
         binByteLength: encoded.bin.byteLength,
+        ...(light ? { lighting: light.info } : {}),
         ...(info.generation ? { generation: info.generation } : {}),
         source: {
             ...(info.sourceCount !== undefined ? { count: info.sourceCount } : {}),
@@ -487,14 +612,15 @@ const buildVoxelV2 = (octree: SparseOctree, info: VoxelFileInfo): { metadata: Vo
             }
         } as VoxelMetadataV2['source']
     };
-    return { metadata, bin: encoded.bin };
+    return { metadata, bin: encoded.bin, lightBin: light ? light.bin : null };
 };
 
 /**
  * Write octree data to files. A `.voxel.json` filename writes the metadata and its `.voxel.bin`
- * next to it, as v1.1 (the default) or v2 (`info.format: '2'`). A `.voxel` filename writes a v2
- * bundle: a zip holding `<name>.voxel.json` and `<name>.voxel.bin`, stored uncompressed with each
- * entry's data starting on a 4-byte boundary.
+ * next to it, as v1.1 (the default) or v2 (`info.format: '2'`), plus `.voxel.light.bin` when v2
+ * has lighting. A `.voxel` filename writes a v2 bundle: a zip holding `<name>.voxel.json`,
+ * `<name>.voxel.bin` and `<name>.voxel.light.bin`, stored uncompressed with each entry's data
+ * starting on a 4-byte boundary.
  *
  * @param fs - File system for writing output files.
  * @param filename - Output filename ending in `.voxel.json` or `.voxel`.
@@ -513,7 +639,7 @@ const writeOctreeFiles = async (
     }
 
     if (bundle || info.format === '2') {
-        const { metadata, bin } = buildVoxelV2(octree, info);
+        const { metadata, bin, lightBin } = buildVoxelV2(octree, info);
         const jsonBytes = new TextEncoder().encode(JSON.stringify(metadata, null, 2));
         if (bundle) {
             const name = basename(filename).slice(0, -'.voxel'.length);
@@ -521,6 +647,7 @@ const writeOctreeFiles = async (
             const zipFs = new ZipFileSystem(bundleWriter, { align: 4 });
             await writeFile(zipFs, `${name}.voxel.json`, jsonBytes);
             await writeFile(zipFs, `${name}.voxel.bin`, bin);
+            if (lightBin) await writeFile(zipFs, `${name}.voxel.light.bin`, lightBin);
             await zipFs.close();
             logWrittenFile(basename(filename), bundleWriter.bytesWritten);
         } else {
@@ -529,6 +656,11 @@ const writeOctreeFiles = async (
             const binFilename = filename.replace(/\.voxel\.json$/i, '.voxel.bin');
             await writeFile(fs, binFilename, bin);
             logWrittenFile(basename(binFilename), bin.byteLength);
+            if (lightBin) {
+                const lightFilename = filename.replace(/\.voxel\.json$/i, '.voxel.light.bin');
+                await writeFile(fs, lightFilename, lightBin);
+                logWrittenFile(basename(lightFilename), lightBin.byteLength);
+            }
         }
         return;
     }
@@ -574,6 +706,84 @@ const writeOctreeFiles = async (
 };
 
 /**
+ * Build the lighting voxels: the filtered voxelization (no fill or carve) clipped to the
+ * collision grid, cropped to its occupied blocks, with a colour for every block a ray can hit.
+ *
+ * @param buffer - Filtered voxelization, keyed in the voxelization grid. Consumed.
+ * @param nb - Block counts of the voxelization grid.
+ * @param bounds - Bounds of the voxelization grid.
+ * @param region - Collision grid bounds to clip to.
+ * @param sceneBounds - Scene bounds recorded in the octree.
+ * @param voxelResolution - Voxel size.
+ * @param measured - Colours measured on the voxelization grid.
+ * @returns The lighting octree and colours, or null when nothing lies in the region.
+ * @ignore
+ */
+const buildLightingGrid = (
+    buffer: BlockMaskBuffer,
+    nb: [number, number, number],
+    bounds: Bounds,
+    region: Bounds,
+    sceneBounds: Bounds,
+    voxelResolution: number,
+    measured: MeasuredColours
+): { octree: SparseOctree; colors: VoxelColors } | null => {
+    const [nbx, nby, nbz] = nb;
+    const bs = 4 * voxelResolution;
+    const lo = [
+        Math.max(0, Math.round((region.min.x - bounds.min.x) / bs)),
+        Math.max(0, Math.round((region.min.y - bounds.min.y) / bs)),
+        Math.max(0, Math.round((region.min.z - bounds.min.z) / bs))
+    ];
+    const hi = [
+        Math.min(nbx, Math.round((region.max.x - bounds.min.x) / bs)),
+        Math.min(nby, Math.round((region.max.y - bounds.min.y) / bs)),
+        Math.min(nbz, Math.round((region.max.z - bounds.min.z) / bs))
+    ];
+    const clipped = new BlockMaskBuffer();
+    const inside = (idx: number): boolean => {
+        const bx = idx % nbx;
+        const by = Math.floor(idx / nbx) % nby;
+        const bz = Math.floor(idx / (nbx * nby));
+        return bx >= lo[0] && by >= lo[1] && bz >= lo[2] && bx < hi[0] && by < hi[1] && bz < hi[2];
+    };
+    const solid = buffer.getSolidBlocks();
+    for (let i = 0; i < solid.length; i++) {
+        if (inside(solid[i])) clipped.addBlock(solid[i], 0xffffffff, 0xffffffff);
+    }
+    const mixed = buffer.getMixedBlocks();
+    for (let i = 0; i < mixed.blockIdx.length; i++) {
+        if (inside(mixed.blockIdx[i])) clipped.addBlock(mixed.blockIdx[i], mixed.masks[i * 2], mixed.masks[i * 2 + 1]);
+    }
+    buffer.clear();
+    if (clipped.count === 0) return null;
+
+    const cropped = cropBufferBounds(clipped, nbx, nby, nbz, bounds, voxelResolution);
+    const lightNb: [number, number, number] = [
+        Math.round((cropped.gridBounds.max.x - cropped.gridBounds.min.x) / bs),
+        Math.round((cropped.gridBounds.max.y - cropped.gridBounds.min.y) / bs),
+        Math.round((cropped.gridBounds.max.z - cropped.gridBounds.min.z) / bs)
+    ];
+    const offset: [number, number, number] = [cropped.region.minBx, cropped.region.minBy, cropped.region.minBz];
+    const lookup = buildBlockLookup(clipped);
+    const colors = colourFinalGrid(bufferOccupancy(clipped, lookup, nb, lightNb, offset), measured, nb, offset);
+    lookup.blocks.releaseStorage();
+
+    const octree = buildSparseOctreeFromBuffer(
+        clipped,
+        nbx,
+        nby,
+        nbz,
+        cropped.gridBounds,
+        sceneBounds,
+        voxelResolution,
+        cropped.region
+    );
+    clipped.clear();
+    return { octree, colors };
+};
+
+/**
  * Voxelizes Gaussian splat data and writes the result as a sparse voxel octree.
  *
  * This function performs GPU-accelerated voxelization of Gaussian splat data
@@ -608,6 +818,9 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
     const {
         filename,
         format,
+        lighting = true,
+        lightingSource,
+        distantSource,
         dataTable: input,
         voxelResolution = 0.05,
         opacityCutoff = 0.1,
@@ -640,6 +853,8 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
     const hasNav = !!(navCapsule && navSeed && navCapsule.height > 0);
     const hasFillExterior = !!(navExteriorRadius && navSeed);
     const hasFloorFill = floorFill;
+    const isV2 = format === '2' || filename.toLowerCase().endsWith('.voxel');
+    const wantsLighting = isV2 && lighting && !!lightingSource;
 
     // Build a DataTable in engine space containing only the columns needed
     // for voxelization (no SH, so SH rotation cost is never paid).
@@ -718,21 +933,64 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
         );
 
         const buffer = await voxelizeToBuffer(bvh, gpuVoxelization, gridBounds, voxelResolution, opacityCutoff);
-        bvh = null;
-        pcDataTable = null;
-        extentsResult = null;
-        cols = null;
 
-        gpuVoxelization.destroy();
-        gpuVoxelization = null;
-
-        const filterSub = logger.group('Filtering');
+        // Lighting colour needs the BVH and GPU Gaussians until it has measured the blocks;
+        // without it they're released before filtering, as before.
+        const releaseVoxelization = () => {
+            bvh = null;
+            pcDataTable = null;
+            extentsResult = null;
+            cols = null;
+            gpuVoxelization?.destroy();
+            gpuVoxelization = null;
+        };
         const nbxInit = Math.round((gridBounds.max.x - gridBounds.min.x) / (4 * voxelResolution));
         const nbyInit = Math.round((gridBounds.max.y - gridBounds.min.y) / (4 * voxelResolution));
         const nbzInit = Math.round((gridBounds.max.z - gridBounds.min.z) / (4 * voxelResolution));
+
+        // Measure block colours on the raw voxelization, keyed in this (uncropped, unfilled) grid,
+        // then release the voxelization state before filtering so the two don't overlap in memory.
+        const initNb: [number, number, number] = [nbxInit, nbyInit, nbzInit];
+        const initBounds: Bounds = { min: gridBounds.min.clone(), max: gridBounds.max.clone() };
+        let measured: MeasuredColours | null = null;
+        if (wantsLighting) {
+            const sub = logger.group('Measuring colour');
+            pcDataTable = null;
+            cols = null;
+            measured = await measureBlockColours({
+                source: lightingSource!.source,
+                pool: lightingSource!.pool,
+                numGaussians: input.numRows,
+                logitOpacity: dataTable.getColumnByName('opacity')!.data,
+                linearOpacity: input.getColumnByName(OPACITY_LINEAR_COLUMN)?.data ?? null,
+                bvh: bvh!,
+                voxelization: gpuVoxelization!,
+                buffer,
+                nb: initNb,
+                gridBounds,
+                voxelResolution
+            });
+            sub.end();
+        }
+        releaseVoxelization();
+
+        const filterSub = logger.group('Filtering');
         const filteredBuffer = filterAndFillBlocks(buffer, nbxInit, nbyInit, nbzInit, MAX_V1_MIXED_LEAVES);
         buffer.clear();
         filterSub.end();
+
+        // The lighting voxels are the filtered voxelization without fill or carve; keep a copy
+        // until the collision grid's final bounds are known.
+        let lightBuffer: BlockMaskBuffer | null = null;
+        if (measured) {
+            lightBuffer = new BlockMaskBuffer(filteredBuffer.solidCount, filteredBuffer.mixedCount);
+            const solid = filteredBuffer.getSolidBlocks();
+            for (let i = 0; i < solid.length; i++) lightBuffer.addBlock(solid[i], 0xffffffff, 0xffffffff);
+            const mixed = filteredBuffer.getMixedBlocks();
+            for (let i = 0; i < mixed.blockIdx.length; i++) {
+                lightBuffer.addBlock(mixed.blockIdx[i], mixed.masks[i * 2], mixed.masks[i * 2 + 1]);
+            }
+        }
 
         const needsMutableGrid = hasFillExterior || hasFloorFill || hasNav || collisionMeshShape !== null;
         let glbBytes: Uint8Array | null = null;
@@ -839,6 +1097,37 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
         logger.info(`interior nodes: ${fmtCount(octree.numInteriorNodes)}`);
         logger.info(`mixed leaves: ${fmtCount(octree.numMixedLeaves)}`);
 
+        let lightingPart: VoxelLighting | undefined;
+        if (measured && lightBuffer) {
+            const sub = logger.group('Lighting');
+            const light = buildLightingGrid(
+                lightBuffer,
+                initNb,
+                initBounds,
+                gridBounds,
+                bounds,
+                voxelResolution,
+                measured
+            );
+            lightBuffer = null;
+            measured = null;
+            if (light) {
+                logger.info(`lighting mixed leaves: ${fmtCount(light.octree.numMixedLeaves)}`);
+                logger.info(`lighting colours: ${fmtCount(light.colors.keys.length)}`);
+                const distant = await renderDistantMap(
+                    distantSource ?? lightingSource!.source,
+                    lightingSource!.pool,
+                    device,
+                    light.octree.gridBounds,
+                    DISTANT_MAP_SIZE
+                );
+                lightingPart = { ...light, distant, distantSize: DISTANT_MAP_SIZE };
+            } else {
+                logger.warn('no lighting voxels inside the collision grid; writing without lighting');
+            }
+            sub.end();
+        }
+
         const writingSub = logger.group('Writing');
         await writeOctreeFiles(fs, filename, octree, {
             format,
@@ -850,7 +1139,8 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
                 carve: hasNav ? { height: navCapsule!.height, radius: navCapsule!.radius } : null,
                 seed: hasFillExterior || hasNav ? [navSeed!.x, navSeed!.y, navSeed!.z] : null
             },
-            sourceCount: input.numRows
+            sourceCount: input.numRows,
+            lighting: lightingPart
         });
 
         if (glbBytes) {

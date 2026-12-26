@@ -44,6 +44,61 @@
         "numMixedLeaves": { "type": "integer", "minimum": 0 },
         "numNodes": { "type": "integer", "minimum": 0 },
         "binByteLength": { "type": "integer", "minimum": 0 },
+        "lighting": {
+            "type": "object",
+            "required": [
+                "originBlock",
+                "blocks",
+                "root",
+                "numInteriorNodes",
+                "numMixedLeaves",
+                "numNodes",
+                "color",
+                "distant",
+                "byteLength"
+            ],
+            "properties": {
+                "originBlock": {
+                    "type": "array",
+                    "items": { "type": "integer" },
+                    "minItems": 3,
+                    "maxItems": 3
+                },
+                "blocks": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 1 },
+                    "minItems": 3,
+                    "maxItems": 3
+                },
+                "root": { "enum": ["empty", "solid", "interior"] },
+                "numInteriorNodes": { "type": "integer", "minimum": 0 },
+                "numMixedLeaves": { "type": "integer", "minimum": 0 },
+                "numNodes": { "type": "integer", "minimum": 0 },
+                "color": {
+                    "type": "object",
+                    "required": ["codec", "count"],
+                    "properties": {
+                        "codec": { "const": "rgbp" },
+                        "count": { "type": "integer", "minimum": 0 }
+                    }
+                },
+                "distant": {
+                    "oneOf": [
+                        { "type": "null" },
+                        {
+                            "type": "object",
+                            "required": ["codec", "mapping", "size"],
+                            "properties": {
+                                "codec": { "const": "rgbp" },
+                                "mapping": { "const": "octahedral" },
+                                "size": { "type": "integer", "minimum": 1 }
+                            }
+                        }
+                    ]
+                },
+                "byteLength": { "type": "integer", "minimum": 0 }
+            }
+        },
         "generation": {
             "type": "object",
             "properties": {

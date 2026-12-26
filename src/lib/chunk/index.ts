@@ -7,6 +7,7 @@ export {
     type LayerLayout,
     type ExtraColumn,
     SH_REST_COUNTS,
+    DIRECTION_COLUMNS,
     OPACITY_LINEAR_COLUMN,
     POSITION_STRIDE,
     GEOMETRIC_STRIDE,

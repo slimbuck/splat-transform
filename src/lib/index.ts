@@ -49,8 +49,11 @@ export type {
     Stats,
     Info,
     MortonOrder,
+    SplatLighting,
     Decimate
 } from './process';
+// the extra columns the splatLighting action adds
+export { SPLAT_LIGHTING_COLUMNS } from './ops';
 
 // Chunk-native decimation (--decimate): the frozen pre-3.2 decimator, which
 // removes at a uniform rate everywhere; see lib/decimate-uniform/README.md
@@ -89,7 +92,16 @@ export { readCsv, readGlb, readKsplat, readMjs, readPly, readSog, readSplat, rea
 
 // Voxel collision files (reference decoder for .voxel.json + .voxel.bin, v1.1 and v2)
 export { readVoxel } from './readers';
-export type { VoxelData, VoxelMetadataV2, VoxelGeneration, VoxelFrame, VoxelOutside, VoxelRoot } from './readers';
+export type {
+    VoxelData,
+    VoxelMetadataV2,
+    VoxelGeneration,
+    VoxelFrame,
+    VoxelOutside,
+    VoxelRoot,
+    VoxelLightingInfo,
+    VoxelLightingData
+} from './readers';
 
 // Individual writers (advanced use; DataTable-input compat set)
 export {

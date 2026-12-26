@@ -51,15 +51,38 @@ const load = async (expected) => {
         return readVoxel(new TextDecoder().decode(await read(`${base}.voxel.json`)), await read(`${base}.voxel.bin`));
     }
     const json = expected.files.find(f => f.endsWith('.voxel.json'));
-    const bin = expected.files.find(f => f.endsWith('.voxel.bin'));
-    return readVoxel(readFileSync(new URL(json, dir), 'utf8'), new Uint8Array(readFileSync(new URL(bin, dir))));
+    const bin = expected.files.find(f => f.endsWith('.voxel.bin') && !f.endsWith('.light.bin'));
+    const light = expected.files.find(f => f.endsWith('.voxel.light.bin'));
+    return readVoxel(
+        readFileSync(new URL(json, dir), 'utf8'),
+        new Uint8Array(readFileSync(new URL(bin, dir))),
+        light ? new Uint8Array(readFileSync(new URL(light, dir))) : undefined
+    );
+};
+
+// RGBP to linear, as the engine's decodeRGBP
+const decodeRGBP = (r, g, b, p) => [r, g, b].map(c => ((c / 255) * (8 - (7 * p) / 255)) ** 2);
+
+// every voxel of a grid and one beyond each face against the expected solid list
+const checkSolid = (data, blocks, solidVoxels, outside) => {
+    const solid = new Set(solidVoxels.map(v => v.join(',')));
+    const [nx, ny, nz] = blocks.map(b => b * 4);
+    for (let z = -1; z <= nz; z++) {
+        for (let y = -1; y <= ny; y++) {
+            for (let x = -1; x <= nx; x++) {
+                const inside = x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz;
+                const want = inside ? solid.has(`${x},${y},${z}`) : outside === 'solid';
+                assert.strictEqual(isSolid(data, x, y, z), want, `voxel ${x},${y},${z}`);
+            }
+        }
+    }
 };
 
 describe('voxel format fixtures', () => {
     const names = readdirSync(dir).filter(f => f.endsWith('.expected.json'));
 
     it('has fixtures', () => {
-        assert.ok(names.length >= 7);
+        assert.ok(names.length >= 8);
     });
 
     for (const name of names) {
@@ -72,16 +95,37 @@ describe('voxel format fixtures', () => {
             assert.deepStrictEqual(data.blocks, expected.blocks);
             assert.strictEqual(data.outside, expected.outside);
 
-            const solid = new Set(expected.solidVoxels.map(v => v.join(',')));
-            const [nx, ny, nz] = expected.blocks.map(b => b * 4);
-            for (let z = -1; z <= nz; z++) {
-                for (let y = -1; y <= ny; y++) {
-                    for (let x = -1; x <= nx; x++) {
-                        const inside = x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz;
-                        const want = inside ? solid.has(`${x},${y},${z}`) : expected.outside === 'solid';
-                        assert.strictEqual(isSolid(data, x, y, z), want, `voxel ${x},${y},${z}`);
-                    }
-                }
+            checkSolid(data, expected.blocks, expected.solidVoxels, expected.outside);
+
+            if (!expected.lighting) {
+                assert.strictEqual(data.lighting, undefined);
+                return;
+            }
+            const want = expected.lighting;
+            const light = data.lighting;
+            assert.deepStrictEqual(light.originBlock, want.originBlock);
+            assert.deepStrictEqual(light.blocks, want.blocks);
+            checkSolid({ ...light, outside: 'empty' }, want.blocks, want.solidVoxels, 'empty');
+
+            const [nbx, nby] = want.blocks;
+            assert.strictEqual(light.keys.length, want.colors.length);
+            for (const c of want.colors) {
+                const [bx, by, bz] = c.block;
+                const i = light.keys.indexOf(bx + nbx * (by + nby * bz));
+                assert.ok(i >= 0, `block ${c.block} has a colour`);
+                const got = [...light.colors.subarray(i * 4, i * 4 + 4)];
+                assert.deepStrictEqual(got, c.rgbp);
+                decodeRGBP(...got).forEach((v, k) => {
+                    assert.ok(Math.abs(v - c.linear[k]) <= 0.02 * Math.max(1, c.linear[k]), `block ${c.block} channel ${k}`);
+                });
+            }
+
+            assert.strictEqual(light.distant.size, want.distant.size);
+            for (const t of want.distant.texels) {
+                const o = (t.j * want.distant.size + t.i) * 4;
+                const got = [...light.distant.data.subarray(o, o + 4)];
+                assert.deepStrictEqual(got, t.rgbp);
+                assert.strictEqual(got.some(b => b !== 0), t.covered);
             }
         });
     }

@@ -1,5 +1,6 @@
 import { Mat3, Quat, Vec3 } from 'playcanvas';
 
+import { DIRECTION_COLUMNS } from '../chunk';
 import type { Transform } from '../utils';
 import { RotateSH } from '../utils';
 
@@ -187,6 +188,25 @@ const transformColumns = (
                     result.set(name, shDst[j][k]);
                 }
             }
+        }
+    }
+
+    // Direction columns (rotated, not translated or scaled)
+    if (!rotIsIdentity) {
+        for (const names of DIRECTION_COLUMNS) {
+            if (!names.every((n) => dataTable.hasColumn(n)) || !names.some((n) => columnNames.includes(n))) continue;
+            const src = names.map((n) => dataTable.getColumnByName(n)!.data);
+            const dst = src.map((d) => (inPlace ? d : new Float32Array(numRows)));
+            for (let i = 0; i < numRows; ++i) {
+                _v.set(src[0][i], src[1][i], src[2][i]);
+                r.transformVector(_v, _v);
+                dst[0][i] = _v.x;
+                dst[1][i] = _v.y;
+                dst[2][i] = _v.z;
+            }
+            names.forEach((n, k) => {
+                if (columnNames.includes(n)) result.set(n, dst[k]);
+            });
         }
     }
 

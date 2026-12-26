@@ -898,6 +898,27 @@ describe('buildSparseOctree', function () {
         });
     });
 
+    describe('tree depth', function () {
+        it('builds to the grid size\'s depth when every block is in its low corner', function () {
+            // 8 blocks a side derives depth 3; blocks only near the origin used to
+            // stop the stream builder's tree at depth 1, below the depth v2 derives
+            const NB = 8;
+            const acc = new BlockMaskBuffer();
+            acc.addBlock(linearBlockIdx(0, 0, 0, NB, NB), 0x12345678, 0x9ABCDEF0);
+            acc.addBlock(linearBlockIdx(1, 1, 1, NB, NB), 0xFFFFFFFF, 0xFFFFFFFF);
+            const gridBounds = { min: new Vec3(0, 0, 0), max: new Vec3(8, 8, 8) };
+            for (const options of [{}, { dense: true }]) {
+                const octree = buildSparseOctree(
+                    gridFromBuffer(acc, NB * 4, NB * 4, NB * 4),
+                    gridBounds, gridBounds, 0.25,
+                    options
+                );
+                assert.strictEqual(octree.treeDepth, 3);
+                assert.deepStrictEqual(walkLeaves(octree).map(l => l.morton).sort((a, b) => a - b), [0, 7]);
+            }
+        });
+    });
+
     describe('dense mip construction', function () {
         it('should match the stream builder leaf set', function () {
             const NBX = 8, NBY = 8, NBZ = 8;

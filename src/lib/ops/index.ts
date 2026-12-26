@@ -10,4 +10,6 @@ export { reduceBandsSource } from './reduce-bands-source';
 export { concatSource } from './concat-source';
 export { filterNaNRows, filterByValueRows, filterBoxRows, filterSphereRows } from './filter-mask';
 export { computeSourceStats } from './stats';
+export { SPLAT_LIGHTING_COLUMNS, computeSplatLighting, splatLightingSource } from './splat-lighting';
+export type { SplatLightingData } from './splat-lighting';
 export type { LodStats, LodStatsData, SourceStats } from './stats';

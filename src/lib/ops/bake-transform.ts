@@ -1,6 +1,6 @@
 import { Mat3 } from 'playcanvas';
 
-import { SH_REST_COUNTS } from '../chunk';
+import { DIRECTION_COLUMNS, SH_REST_COUNTS } from '../chunk';
 import type { ChunkData, ReadRequest, ChunkSource, ChunkSourceMetadata } from '../chunk';
 import type { Transform } from '../utils';
 import { RotateSH } from '../utils';
@@ -18,7 +18,8 @@ const SH_PER_CHANNEL = [0, 3, 8, 15, 24];
  *  - `position`  — full TRS via `transformPoint`
  *  - `geometric` — compose the rotation onto the quaternion; add `log(scale)` to the log-scales
  *  - `color`     — rotate the SH rest coefficients (DC is unaffected)
- *  - `other`     — untouched (user data, not coordinate-dependent)
+ *  - `other`     — direction columns ({@link DIRECTION_COLUMNS}) rotated; the rest untouched
+ *                  (user data, not coordinate-dependent)
  *
  * The returned source reports `meta.transform = targetSpace` (its data is now
  * baked). Consumers (writers, GPU feeds) wrap their input with this once and
@@ -112,11 +113,40 @@ const bakeTransform = (src: ChunkSource, targetSpace: Transform): ChunkSource =>
         }
     };
 
+    // word offsets of the direction columns present in the `other` layer
+    const otherFields = src.meta.layouts.other?.fields;
+    const directions = rotIdentity
+        ? []
+        : DIRECTION_COLUMNS.filter((names) => names.every((n) => otherFields?.[n])).map((names) =>
+              names.map((n) => otherFields![n].byteOffset >>> 2)
+          );
+
+    const bakeOther = (cd: ChunkData): void => {
+        const f = new Float32Array(cd.data);
+        const stride = cd.stride >>> 2;
+        for (const [ox, oy, oz] of directions) {
+            for (let i = 0; i < cd.count; i++) {
+                const o = i * stride;
+                const x = f[o + ox],
+                    y = f[o + oy],
+                    z = f[o + oz];
+                const ix = rw * x + ry * z - rz * y; // rotation.transformVector
+                const iy = rw * y + rz * x - rx * z;
+                const iz = rw * z + rx * y - ry * x;
+                const iw = -rx * x - ry * y - rz * z;
+                f[o + ox] = ix * rw + iw * -rx + iy * -rz - iz * -ry;
+                f[o + oy] = iy * rw + iw * -ry + iz * -rx - ix * -rz;
+                f[o + oz] = iz * rw + iw * -rz + ix * -ry - iy * -rx;
+            }
+        }
+    };
+
     const read = async (req: ReadRequest): Promise<void> => {
         await src.read(req);
         if (req.position) bakePosition(req.position);
         if (req.geometric) bakeGeometric(req.geometric);
         if (req.color) bakeColor(req.color);
+        if (req.other && directions.length) bakeOther(req.other);
     };
 
     return { meta, read, close: () => src.close() };

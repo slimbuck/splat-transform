@@ -314,8 +314,9 @@ function buildDenseTypeLevels(grid: SparseVoxelGrid, maxDepth: number): DenseLev
 
         levels.push({ types, nbx, nby, nbz, nonEmptyCount });
 
+        // (a single node at the origin doesn't stop it: the root must sit at maxDepth, the depth
+        // v2 derives from the grid size)
         if (nonEmptyCount === 0) break;
-        if (nonEmptyCount === 1 && readBlockType(types, 0) !== BLOCK_EMPTY) break;
     }
 
     return levels;
@@ -865,17 +866,12 @@ function buildSparseOctreeFromStreams(
     // === Build levels 2..treeDepth from level 1 upward ===
     // Same logic as before — single-array linear scan. We push each level
     // before building the next, then push the final root after the loop.
+    // Every level up to treeDepth is built, even once the occupied blocks have
+    // converged to one node at morton 0 (all in the grid's low corner): v2
+    // derives the depth from the grid size, so the root must sit at it.
     if (curMortons.length === 0) {
         // Empty input: nothing to push. interiorLevels stays empty.
         actualDepth = 1;
-    } else if (curMortons.length === 1 && curMortons[0] === 0) {
-        // Level 1 IS the root.
-        actualDepth = 1;
-        interiorLevels.push({
-            mortons: curMortons,
-            types: curTypes,
-            childMasks: curChildMasks
-        });
     } else {
         for (let level = 1; level < treeDepth; level++) {
             const targetStep = 1 + Math.min(levelSteps, Math.floor(((level + 1) / treeDepth) * levelSteps));
@@ -936,14 +932,6 @@ function buildSparseOctreeFromStreams(
             curMortons = nextMortons;
             curTypes = nextTypes;
             curChildMasks = nextChildMasks;
-
-            // Each iteration consumes n >= 1 entries and produces ceil(n/8) >= 1
-            // parents, so curMortons.length stays >= 1 here; we only need to
-            // check for convergence to a single root at morton 0.
-            if (curMortons.length === 1 && curMortons[0] === 0) {
-                actualDepth = level + 1;
-                break;
-            }
         }
 
         // Save root. By the invariant above, curMortons.length >= 1 always.

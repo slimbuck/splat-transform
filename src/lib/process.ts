@@ -5,7 +5,7 @@ import { dataTableToChunkSource, materializeToDataTable } from './compat/data-ta
 import { Column, DataTable, sortMortonOrder, convertToSpace, getSHBands } from './data-table';
 import type { Row } from './data-table';
 import { decimateSource } from './decimate-uniform';
-import { computeSourceStats } from './ops';
+import { computeSourceStats, splatLightingSource } from './ops';
 import type { InputFormat } from './read';
 import { formatSourceInfo, formatSourceStats } from './source-info';
 import type { DeviceCreator } from './types';
@@ -155,6 +155,17 @@ type MortonOrder = {
 };
 
 /**
+ * Add each gaussian's bent normal and ambient occlusion, traced through the object's own opacity,
+ * as the extra columns `light_nx`, `light_ny`, `light_nz` and `light_ao`, for a viewer lighting a
+ * dynamic object. For one object (a person, a prop), not a scene. Later rotations turn the normals
+ * with the gaussians. SOG output stores the columns as one blind texture.
+ */
+type SplatLighting = {
+    /** Action type identifier. */
+    kind: 'splatLighting';
+};
+
+/**
  * Simplify splats to a target count using NanoGS progressive pairwise merging.
  *
  * Instead of discarding low-visibility splats, this iteratively merges nearby
@@ -238,6 +249,7 @@ type ProcessOptions = {
  * - `stats` - Print per-LOD, per-column statistics to logger
  * - `info` - Print structural metadata to logger
  * - `mortonOrder` - Reorder splats by Morton code for spatial locality
+ * - `splatLighting` - Add bent normals and ambient occlusion for lighting one object
  * - `decimate` - Simplify to target count via progressive pairwise merging
  */
 type ProcessAction =
@@ -255,6 +267,7 @@ type ProcessAction =
     | Stats
     | Info
     | MortonOrder
+    | SplatLighting
     | Decimate;
 
 // Describe a delta as "removed N" / "added N" relative to the previous count.
@@ -553,6 +566,15 @@ const processDataTable = async (
                 result.permuteRowsInPlace(indices);
                 break;
             }
+            case 'splatLighting': {
+                // the columns are in the stored space the source pass bakes into, which the
+                // table keeps as its transform
+                const pool = createChunkDataPool();
+                const lit = await splatLightingSource(dataTableToChunkSource(result), pool);
+                result = await materializeToDataTable(lit, pool);
+                await lit.close();
+                break;
+            }
             case 'decimate': {
                 let keepCount: number;
                 if (processAction.count !== null) {
@@ -639,5 +661,6 @@ export {
     type Stats,
     type Info,
     type MortonOrder,
+    type SplatLighting,
     type Decimate
 };
